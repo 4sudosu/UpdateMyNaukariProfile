@@ -482,6 +482,13 @@ async function ensureFarmBrowser(opts) {
   }
   const puppeteer = needPuppeteer();
   const mode = farmMode();
+  // A previous run's Chrome can outlive the server and keep the profile lock;
+  // puppeteer can't attach to it, so clear it before relaunching (no in-process
+  // browser exists at this point — the connected case returned above).
+  const profileDir = mode === "headless" ? HEADLESS_PROFILE_DIR : BROWSER_PROFILE_DIR;
+  // ($| ) keeps the pattern from matching this very shell's command line.
+  await sh(`pkill -f -- "user-data-dir=${profileDir}($| )" || true`);
+  await new Promise((r) => setTimeout(r, 1500)); // let it release the profile lock
   let browser;
   if (mode === "headless") {
     const { executablePath, args } = await resolveHeadless();

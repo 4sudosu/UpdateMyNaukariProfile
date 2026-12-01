@@ -2097,21 +2097,22 @@ server.listen(PORT, async () => {
     for (const p of reg.profiles) {
       try {
         if (running[p.id]) continue;
-        // 1) Linked browser tab (Chrome GUI / farm): visit naukri.com in the tab.
+        // 1) Linked browser tab (Chrome GUI / farm): ensure it's open in the
+        // background (minimized, never raised) and visit naukri.com in it.
+        // Opening comes FIRST so a broken HTTP session below can never skip
+        // the tab visit — that's what keeps the login warm.
         try {
-          const t = await bl.checkProfileTab(p.id);
-          if (t.open) {
-            const h = await bl.keepAliveFarmTab(p.id);
-            if (h.open && h.live && h.cookies && h.cookies.nauk_at) {
-              const jar = createJar();
-              for (const [k, v] of Object.entries(h.cookies)) {
-                if (v) jar.set(k, v);
-              }
-              await fetchProfileId({ jar }, h.cookies.nauk_at);
-              saveSession(p, jar, h.cookies.nauk_at);
-              log(`[${p.name}] keep-alive OK (Chrome tab visit — link stays warm)`);
-              continue;
+          await bl.openProfileTab(p.id, p.name, openSession(p).cookies || undefined, { background: true });
+          const h = await bl.keepAliveFarmTab(p.id);
+          if (h.open && h.live && h.cookies && h.cookies.nauk_at) {
+            const jar = createJar();
+            for (const [k, v] of Object.entries(h.cookies)) {
+              if (v) jar.set(k, v);
             }
+            await fetchProfileId({ jar }, h.cookies.nauk_at);
+            saveSession(p, jar, h.cookies.nauk_at);
+            log(`[${p.name}] keep-alive OK (Chrome tab visit — link stays warm)`);
+            continue;
           }
         } catch {}
         // 2) Saved HTTP session: renew the 60-min token if near expiry, then probe.
@@ -2138,13 +2139,6 @@ server.listen(PORT, async () => {
         } else {
           log(`[${p.name}] keep-alive OK (session still live)`);
         }
-        // Open the farm tab in the BACKGROUND when it's missing (server
-        // restart or the window was closed): the window matters for keeping
-        // the link visible, but it must never appear in front — it is
-        // minimized the moment it shows and never raised/focused from here.
-        try {
-          await bl.openProfileTab(p.id, p.name, openSession(p).cookies || undefined, { background: true });
-        } catch {}
       } catch (e) {
         log(`[${p.name}] keep-alive: session not refreshable (${(e && e.message) || e})`);
       }
