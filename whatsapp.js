@@ -89,7 +89,10 @@ async function startWhatsApp() {
     const { state, saveCreds } = await baileys.useMultiFileAuthState(sessionDir());
     let version;
     try {
-      version = (await baileys.fetchLatestBaileysVersion()).version;
+      // fetchLatestBaileysVersion() only reads Baileys' own repo constant
+      // (stale → WhatsApp replies 405 client_too_old, no QR ever — upstream
+      // issues #2943/#2679). fetchLatestWaWebVersion() asks WhatsApp live.
+      version = (await baileys.fetchLatestWaWebVersion()).version;
     } catch {
       version = undefined; // offline now — Baileys falls back to its default
     }
@@ -130,14 +133,31 @@ async function startWhatsApp() {
           code = null;
         }
         const loggedOut = code === baileys.DisconnectReason.loggedOut;
+        // 401 while creds say "never finished pairing" = dead half-registration
+        // (e.g. a pairing race or a rejected registration wrote creds.me but
+        // never registered). Wipe it and start fresh — otherwise the app is
+        // permanently stuck telling the user to delete the folder by hand.
+        let deadPairing = false;
         if (loggedOut) {
+          try {
+            deadPairing = !JSON.parse(fs.readFileSync(path.join(sessionDir(), "creds.json"), "utf8")).registered;
+          } catch {
+            deadPairing = true; // no creds at all → nothing to lose
+          }
+        }
+        if (deadPairing) {
+          log("Pairing never completed (401) — wiping broken session, starting fresh");
+          try {
+            fs.rmSync(sessionDir(), { recursive: true, force: true });
+          } catch {}
+        } else if (loggedOut) {
           log("Logged out from phone — delete wa-session/ folder and restart to scan again");
         } else {
           log("Connection closed — reconnecting in 5s...");
         }
         sock = null;
         starting = null;
-        if (!loggedOut && isEnabled()) setTimeout(() => startWhatsApp().catch(() => {}), 5000);
+        if ((!loggedOut || deadPairing) && isEnabled()) setTimeout(() => startWhatsApp().catch(() => {}), 5000);
       }
     });
     return sock;
@@ -236,9 +256,41 @@ async function requestPairingCode(phone) {
   if (!s) throw new Error("WhatsApp unavailable (packages missing?)");
   if (connected) throw new Error("Already linked — no code needed");
   if (typeof s.requestPairingCode !== "function") throw new Error("This Baileys version has no pairing-code support — use the QR");
+  // Baileys sets creds.me the instant requestPairingCode runs. If that happens
+  // before WA accepts our registration, the socket sends a LOGIN node instead
+  // of the registration node → WA answers 401 → half-linked dead session.
+  // The official example only calls it once the qr event proves the
+  // registration went through (WhiskeySockets/Baileys Example/example.ts).
+  await waitForQr(s);
   const code = await s.requestPairingCode(digits);
   log(`Pairing code for +${digits}: ${code} (type it on the phone within ~60s)`);
   return { code, phone: digits };
+}
+
+// Resolve once WA accepted the registration (qr event = pair-device refs
+// arrived, or connection open), reject if the socket dies or it takes too long.
+function waitForQr(s, timeoutMs = 45000) {
+  if (qrPending || connected) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      s.ev.off("connection.update", onU);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for WhatsApp to accept registration — try again"));
+    }, timeoutMs);
+    const onU = (u) => {
+      if (u.qr || u.connection === "open") {
+        cleanup();
+        resolve();
+      } else if (u.connection === "close") {
+        cleanup();
+        reject(new Error("Connection closed before pairing was ready — try again"));
+      }
+    };
+    s.ev.on("connection.update", onU);
+  });
 }
 
 // Format "now" in the user's timezone (settings.timezone, e.g.
